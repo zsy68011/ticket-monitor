@@ -18,7 +18,7 @@
 
 用法:
   python monitor.py            # 常规轮询
-  python monitor.py --weekly   # 发送周报（周一由 GitHub Actions 定时触发）
+  python monitor.py --weekly   # 手动请求本期周报（常规轮询会自动于周一9点后尝试）
 """
 import json
 import html
@@ -89,7 +89,17 @@ WPOS_ID = "北京艺术中心"
 WPOS_ID_TAIHU = "台湖"
 
 ALERT_FAIL_STREAK = 5          # 连续5次失败才告警（失败期间数据不丢，恢复后自动补齐）
-ALERT_COOLDOWN_HOURS = 20      # 告警冷却：同一故障每天最多提醒1次
+# 同一来源连续失败期间只提醒一次，成功后重新计数。
+SOURCE_NAMES = {
+    "cal": "国家大剧院／北京艺术中心演出日历",
+    "detail": "国家大剧院票务详情接口",
+    "cnto": "中央民族乐团演出公告",
+    "bjyt": "北京音乐厅",
+    "zsyt": "中山公园音乐堂",
+    "gtys": "国图艺术中心（购票通）",
+    "clcn": "首都图书馆活动",
+    "xsd": "朝阳宣传文化中心（首页公告）",
+}
 WEEK_LOG_DAYS = 14             # 周报事件日志保留天数
 UPCOMING_RECHECK_EVERY_MIN = 0  # >0 时限制对「即将开票」商品的复查频率（分钟）
 
@@ -372,13 +382,10 @@ def scan_articles(state, cfg, events, fetcher, bucket, today):
     init_key = f"{bucket}_init"
     try:
         items = fetcher()
-        state[f"{bucket}_fail"] = 0
+        source_succeeded(state, bucket, today)
     except Exception as e:  # noqa: BLE001
-        streak = state.get(f"{bucket}_fail", 0) + 1
-        state[f"{bucket}_fail"] = streak
         print(f"[ERR] {bucket} 抓取失败: {e}")
-        if streak >= ALERT_FAIL_STREAK:
-            maybe_alert(state, f"{bucket} 连续{streak}次抓取失败: {e}")
+        source_failed(state, bucket, str(e), today)
         return
     first = state.get(init_key) is None
     n_new = 0
@@ -410,13 +417,10 @@ def scan_ext_products(state, cfg, events, fetcher, bucket, today):
     init_key = f"{bucket}_init"
     try:
         items = fetcher()
-        state[f"{bucket}_fail"] = 0
+        source_succeeded(state, bucket, today)
     except Exception as e:  # noqa: BLE001
-        streak = state.get(f"{bucket}_fail", 0) + 1
-        state[f"{bucket}_fail"] = streak
         print(f"[ERR] {bucket} 抓取失败: {e}")
-        if streak >= ALERT_FAIL_STREAK:  # 连续5次失败才告警
-            maybe_alert(state, f"{bucket} 连续{streak}次抓取失败: {e}")
+        source_failed(state, bucket, str(e), today)
         return
 
     first = state.get(init_key) is None  # 首次接入静默收录
@@ -591,18 +595,58 @@ def push(title: str, content_md: str):
     return False
 
 
-def maybe_alert(state, reason: str):
-    """故障告警，带冷却时间；告警不计预算限制（监控健康优先）"""
-    now = time.time()
-    if now - state.get("last_alert_ts", 0) < ALERT_COOLDOWN_HOURS * 3600:
-        print(f"[ALERT-SUPPRESSED] {reason}")
+def enabled_sources(cfg):
+    venues = cfg["venues"]
+    keys = []
+    if any(venues.get(k, True) for k in ("ncpa", "bpac", "taihu")):
+        keys.extend(("cal", "detail"))
+    keys.extend(k for k in ("cnto", "bjyt", "zsyt", "gtys", "clcn", "xsd")
+                if venues.get(k, True))
+    return keys
+
+
+def source_succeeded(state, key, today, partial=False):
+    state[f"{key}_fail"] = 0
+    state.setdefault("source_alerted", {}).pop(key, None)
+    state.setdefault("source_errors", {}).pop(key, None)
+    health = state.setdefault("source_health", {}).setdefault(key, {})
+    health["last_check"] = today.strftime("%Y-%m-%d %H:%M")
+    health["partial"] = partial
+    if not partial:
+        health["last_success"] = health["last_check"]
+
+
+def source_failed(state, key, reason, today=None):
+    today = today or now_bj()
+    state[f"{key}_fail"] = state.get(f"{key}_fail", 0) + 1
+    health = state.setdefault("source_health", {}).setdefault(key, {})
+    health["last_check"] = today.strftime("%Y-%m-%d %H:%M")
+    health["partial"] = False
+    state.setdefault("source_errors", {})[key] = reason[:300]
+    if state[f"{key}_fail"] >= ALERT_FAIL_STREAK and state.setdefault("source_alerted", {}).get(key):
+        print(f"[ALERT-SUPPRESSED] {key} 同一故障已提醒（连续{state[f'{key}_fail']}次）")
+
+
+def send_source_alerts(cfg, state, today):
+    """只提醒连续失败且尚未成功告警的来源；正常恢复后才允许下一次告警。
+    开票优先，不占最后一条推送额度；预算不足时等待下轮。
+    """
+    alerted = state.setdefault("source_alerted", {})
+    keys = [k for k in enabled_sources(cfg)
+            if state.get(f"{k}_fail", 0) >= ALERT_FAIL_STREAK and not alerted.get(k)]
+    if not keys:
         return False
-    state["last_alert_ts"] = now
-    ts = now_bj().strftime("%m-%d %H:%M")
-    try_send(state, now_bj(), "开票监控出问题了，请检查",
-             f"**{ts}** 轮询异常：{reason}\n\n"
-             f"下次轮询会自动重试；若持续异常请到仓库 Actions 页查看日志。",
-             force=True)
+    lines = ["## ⚠️ 部分票务来源抓取异常", "其他正常来源仍会继续监控，并不代表整个系统故障。"]
+    for key in keys:
+        reason = state.get("source_errors", {}).get(key, "请查看运行日志")
+        lines.append(f"- **{SOURCE_NAMES[key]}**：连续 {state[f'{key}_fail']} 次失败。{reason}")
+    lines.append("系统继续重试；本轮故障只提醒一次，恢复后重新计数。")
+    title = f"监控异常：{SOURCE_NAMES[keys[0]]}" if len(keys) == 1 else f"监控异常：{len(keys)} 个来源抓取失败"
+    if not try_send(state, today, title, "\n".join(lines), reserve=1):
+        return False
+    for key in keys:
+        alerted[key] = True
+    state["last_alert_ts"] = time.time()
     return True
 
 
@@ -616,15 +660,16 @@ def _push_budget(state, today):
     return b
 
 
-def try_send(state, today, title, content, reserve=0, force=False):
-    """按每日预算推送。reserve=为更紧急消息预留的名额；
-    force=告警等关键消息不受预算限制。返回是否成功发送"""
+def try_send(state, today, title, content, reserve=0):
+    """所有推送共享每日预算。reserve 为正式开票预留名额。"""
     b = _push_budget(state, today)
-    if not force and b["count"] >= DAILY_PUSH_LIMIT - reserve:
+    if b["count"] >= DAILY_PUSH_LIMIT - reserve:
         print(f"[SKIP] 今日额度受限（{b['count']}/{DAILY_PUSH_LIMIT}）: {title[:20]}")
         return False
     try:
-        push(title, content)
+        if not push(title, content):
+            print("[ERR] 推送渠道未确认发送")
+            return False
     except Exception as e:  # noqa: BLE001
         print(f"[ERR] 推送失败: {e}")
         return False
@@ -745,13 +790,9 @@ def monitor(cfg, state):
 
     # 网站异常 -> 连续N次失败才告警（期间数据不丢，恢复轮自动补齐）
     if failed_months:
-        cal_streak = state.get("cal_fail", 0) + 1
-        state["cal_fail"] = cal_streak
-        if cal_streak >= ALERT_FAIL_STREAK:
-            maybe_alert(state, f"演出日历已连续{cal_streak}轮抓取失败: "
-                          f"{','.join(failed_months)}")
+        source_failed(state, "cal", f"失败月份：{','.join(failed_months)}", today)
     else:
-        state["cal_fail"] = 0
+        source_succeeded(state, "cal", today)
 
     edge_month = month_range(cfg["months_ahead"])[-1]
     edge_first_poll = state["edge_month_init"].get(edge_month) is None
@@ -833,24 +874,18 @@ def monitor(cfg, state):
 
     # 商品详情接口大面积异常也纳入连续失败计数
     if detail_total and detail_fail == detail_total:
-        d_streak = state.get("detail_fail", 0) + 1
-        state["detail_fail"] = d_streak
-        if d_streak >= ALERT_FAIL_STREAK:
-            maybe_alert(state, f"票务详情接口已连续{d_streak}轮全部请求失败")
-    else:
-        state["detail_fail"] = 0
+        source_failed(state, "detail", "本轮票务详情请求全部失败", today)
+    elif detail_total:
+        source_succeeded(state, "detail", today, partial=bool(detail_fail))
 
     # ---- 中央民族乐团·民族音乐厅：开票公告文章 ----
     if cfg["venues"].get("cnto", True):
         try:
             articles = fetch_cnto_opens()
-            state["cnto_fail"] = 0
+            source_succeeded(state, "cnto", today)
         except Exception as e:  # noqa: BLE001
             print(f"[ERR] 民族音乐厅列表抓取失败: {e}")
-            streak = state.get("cnto_fail", 0) + 1
-            state["cnto_fail"] = streak
-            if streak >= ALERT_FAIL_STREAK:  # 连续5次失败才告警
-                maybe_alert(state, f"中央民族乐团演出预告连续{streak}次抓取失败: {e}")
+            source_failed(state, "cnto", str(e), today)
             articles = None
         if articles is not None:
             cnto_first = state.get("cnto_v2") is None  # 扩全量文章后首扫静默收录
@@ -900,42 +935,72 @@ def monitor(cfg, state):
 
     prune(state)
 
-    # ---- 推送（预算管理：开票类即时，公告类整点合并，超额排队次日冲正）----
-    urgent = [e for e in events if e["type"] in URGENT_TYPES]
-    ann = [e for e in events if e["type"] not in URGENT_TYPES]
-    ann_q = state.setdefault("ann_queue", [])
-    pending = state.setdefault("pending_events", [])
-    ann_q.extend(ann)
-
-    prev_date = (state.get("push_daily") or {}).get("date")
-    today_str = today.strftime("%Y-%m-%d")
-    day_rolled = prev_date is not None and prev_date != today_str
-
-    outbox = []
-    if pending and day_rolled and today.hour >= 8:
-        outbox.extend(pending)          # 昨日超额积压，上午补发
-        pending.clear()
-    if ann_q and (today.minute < ANN_FLUSH_MINUTE or len(ann_q) >= 6):
-        outbox.extend(ann_q)            # 每小时首个槽位合并公告，省额度
-        ann_q.clear()
-    outbox.extend(urgent)               # 开票类永远即时
-
-    if outbox:
-        n = len(outbox)
-        title = (f"开票提醒：{n} 场演出动态" if n > 1
-                 else f"开票提醒：{outbox[0]['name']}")
-        if try_send(state, today, title, build_message(outbox),
-                    reserve=0 if urgent else 1):
-            print(f"[OK] 推送 {n} 个事件")
-        else:
-            pending.extend(outbox)
-            print(f"[SKIP] {n} 条事件已排队（额度不足或通道失败）")
-    elif ann_q or pending:
-        print(f"[OK] 公告合并中（待冲刷 {len(ann_q)} 条，积压 {len(pending)} 条）")
-    else:
-        print("[OK] 无新开票")
+    dispatch_events(state, events, today)
+    send_source_alerts(cfg, state, today)
 
     return len(events), failed_months
+
+
+def event_key(e):
+    return (e.get("pid"), e.get("type"), tuple(sorted(e.get("added") or [])))
+
+
+def current_events(state, items):
+    """合并完全相同的积压事件，已开票或结束的预告不再重复推送。"""
+    unique = {}
+    for e in items:
+        status = state.get("products", {}).get(e.get("pid"), {}).get("status")
+        if e.get("type") == "upcoming" and status in (STATUS_ONSALE, STATUS_ENDED):
+            continue
+        unique.setdefault(event_key(e), e)
+    return list(unique.values())
+
+
+def dispatch_events(state, events, today):
+    """跨日补发由事件排队日期决定，与其他推送是否已重置日额度无关。"""
+    today_str = today.strftime("%Y-%m-%d")
+    urgent = [e for e in events if e["type"] in URGENT_TYPES]
+    ann = [e for e in events if e["type"] not in URGENT_TYPES]
+    ann_q = current_events(state, state.get("ann_queue", []) + ann)
+    pending = current_events(state, state.get("pending_events", []))
+    eligible, waiting = [], []
+    hourly = today.minute < ANN_FLUSH_MINUTE or len(ann_q) >= 6
+    for e in pending:
+        queued = e.get("queued_date")
+        if ((queued != today_str and today.hour >= 8) or
+                (queued == today_str and (e["type"] in URGENT_TYPES or hourly))):
+            eligible.append(e)
+        else:
+            waiting.append(e)
+    # 预告按原有规则合并；正式开票立即尝试。老积压在次日8点后补发。
+    outbox = current_events(state, eligible + (ann_q if hourly else []) + urgent)
+    # 同一事件若被新扫描重新发现，不要在成功发送后仍留一份旧积压。
+    sending = {event_key(e) for e in outbox}
+    old = {event_key(e): e for e in waiting if event_key(e) in sending}
+    outbox = [old.get(event_key(e), e) for e in outbox]
+    state["ann_queue"] = [] if hourly else [e for e in ann_q if event_key(e) not in sending]
+    waiting = [e for e in waiting if event_key(e) not in sending]
+    state["pending_events"] = waiting
+    if not outbox:
+        if ann_q or waiting:
+            print(f"[OK] 公告合并中（待冲刷 {len(state['ann_queue'])} 条，积压 {len(waiting)} 条）")
+        else:
+            print("[OK] 无新开票")
+        return False
+
+    n = len(outbox)
+    title = f"开票提醒：{n} 场演出动态" if n > 1 else f"开票提醒：{outbox[0]['name']}"
+    has_sale = any(e["type"] in URGENT_TYPES for e in outbox)
+    if try_send(state, today, title, build_message(outbox), reserve=0 if has_sale else 1):
+        print(f"[OK] 推送 {n} 个事件")
+        return True
+
+    # 日期沿用首次排队日期，失败重试不能把昨天积压重新标成今天。
+    for e in outbox:
+        state["pending_events"].append({**e, "queued_date": e.get("queued_date") or today_str})
+    state["pending_events"] = current_events(state, state["pending_events"])
+    print(f"[SKIP] {n} 条事件已排队（额度不足或通道失败）")
+    return False
 
 
 def mk_event(pid, p, drange, etype, added=None):
@@ -983,41 +1048,96 @@ def prune(state):
 # ----------------------------------------------------------------------------
 # 周报
 # ----------------------------------------------------------------------------
-def weekly(cfg, state):
-    today = now_bj()
-    start = (today - dt.timedelta(days=7)).strftime("%m-%d")
-    end = today.strftime("%m-%d")
-    lim = (today - dt.timedelta(days=7)).strftime("%Y-%m-%d")
-    logs = [x for x in state.get("week_log", []) if x["ts"] >= lim]
+def week_period(today):
+    end = today.date() - dt.timedelta(days=today.weekday())
+    return end - dt.timedelta(days=7), end
+
+
+def collect_weekly_stats(start, end):
+    """Actions 总体统计是可选信息，失败时仍可发送来源健康周报。"""
+    if not os.getenv("GH_TOKEN"):
+        return None
+    first = dt.datetime.combine(start, dt.time(), TZ).astimezone(dt.timezone.utc)
+    last = dt.datetime.combine(end, dt.time(), TZ).astimezone(dt.timezone.utc)
+    fmt = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        raw = subprocess.run(
+            ["gh", "run", "list", "--workflow", "monitor.yml", "--branch", "main",
+             "--created", f"{fmt(first)}..{fmt(last)}", "--limit", "1000",
+             "--json", "status,conclusion,createdAt"],
+            check=True, capture_output=True, text=True, timeout=20)
+        rows = [r for r in json.loads(raw.stdout)
+                if fmt(first) <= r["createdAt"] < fmt(last) and r["status"] == "completed"]
+        return len(rows), sum(r["conclusion"] == "success" for r in rows)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print("[WARN] 无法获取 Actions 周统计，继续生成来源健康周报")
+        return None
+
+
+def build_weekly_report(cfg, state, today, stats=None):
+    start, end = week_period(today)
+    logs = [x for x in state.get("week_log", [])
+            if start.isoformat() <= x["ts"] < end.isoformat()]
     tag = {"new_on_sale": "新开票", "on_sale": "正式开票",
            "session_added": "加场", "upcoming": "官宣待开票",
-           "cnto_dyn": "乐团动态"}
-
-    lines = [f"## 📊 开票监控周报（{start} ~ {end}）\n"]
+           "cnto_dyn": "乐团动态", "clcn_dyn": "首图活动", "xsd_dyn": "朝阳文化"}
+    lines = [f"## 📊 开票监控周报（{start:%m-%d} ~ {(end - dt.timedelta(days=1)):%m-%d}，北京时间）\n"]
     if logs:
-        lines.append(f"本周共 {len(logs)} 条开票动态：\n")
+        lines.append(f"上周共 {len(logs)} 条开票动态：\n")
         for x in logs:
             lines.append(f"- `{x['ts'][5:16]}` [{tag.get(x['type'], x['type'])}] "
                          f"**{x['name']}**（{x['vname']}，{x['dates']}）")
     else:
-        lines.append("本周无新开票/加场。")
+        lines.append("上周无新开票/加场。")
+    lines.append("\n### 监控状态（抓取结果不等于实时库存）")
+    if stats is not None:
+        total, ok = stats
+        lines.append(f"- Actions 已完成轮询 {total} 次，成功 {ok} 次（成功不代表所有来源正常）")
+    else:
+        lines.append("- Actions 总体统计暂不可用；以下为各来源实际抓取状态。")
+    health = state.get("source_health", {})
+    for key in enabled_sources(cfg):
+        h = health.get(key, {})
+        last_ok = h.get("last_success") or state.get(f"{key}_init") or "暂无成功记录"
+        streak = state.get(f"{key}_fail", 0)
+        label = f"⚠️ 连续失败 {streak} 次" if streak else ("部分成功" if h.get("partial") else "连续失败 0 次")
+        lines.append(f"- {SOURCE_NAMES[key]}：{label}；上次成功 {last_ok}")
+    current = [p for p in state.get("products", {}).values()
+               if any(d >= today.date().isoformat() for d in (p.get("dates") or []))]
+    n_on = sum(p.get("status") == STATUS_ONSALE for p in current)
+    n_up = sum(p.get("status") == STATUS_UPCOMING for p in current)
+    lines.append(f"- 有今天或未来场次的项目（上次抓取状态）：在售 {n_on} 个，待开票 {n_up} 个")
+    return "\n".join(lines)
 
-    # 监控健康度：优先用 Actions 注入的运行统计
-    total, ok = os.getenv("STATS_TOTAL", ""), os.getenv("STATS_OK", "")
-    last_ok = os.getenv("LAST_OK", "")
-    n_on = sum(1 for p in state["products"].values() if p.get("status") == STATUS_ONSALE)
-    n_up = sum(1 for p in state["products"].values() if p.get("status") == STATUS_UPCOMING)
-    lines.append("\n### 监控状态")
-    if total:
-        ok_n = int(ok) if ok.isdigit() else 0
-        health = "✅ 正常" if total and ok_n >= int(total) * 0.9 else "⚠️ 有失败"
-        lines.append(f"- 本周轮询 {total} 次，成功 {ok or 0} 次 —— {health}")
-    if last_ok:
-        lines.append(f"- 最近一次成功检查：{last_ok[:16].replace('T', ' ')}")
-    lines.append(f"- 当前跟踪演出：在售 {n_on} 场，待开票 {n_up} 场")
 
-    try_send(state, now_bj(), "开票监控周报", "\n".join(lines))
-    print("[OK] 周报已发送")
+def weekly(cfg, state, today=None, manual=False):
+    today = today or now_bj()
+    start, end = week_period(today)
+    period = end.isoformat()
+    if state.get("weekly_sent_period") == period:
+        print("[OK] 本周周报已发送，跳过重复发送")
+        return False
+    # 周一9点开始；后续轮询重试，即使周一整日未运行也能补发本期。
+    # 首次升级若已是周二至周日，则不自动追发当期旧周报。
+    first_period = state.setdefault("weekly_first_seen_period", period)
+    if not manual:
+        if today.weekday() == 0 and today.hour < 9:
+            return False
+        if (today.weekday() != 0 and first_period == period
+                and state.get("weekly_pending_period") != period):
+            return False
+    state["weekly_pending_period"] = period
+    if _push_budget(state, today)["count"] >= DAILY_PUSH_LIMIT - 1:
+        print("[SKIP] 周报延后，保留正式开票名额")
+        return False
+    stats = collect_weekly_stats(start, end)
+    if try_send(state, today, "开票监控周报", build_weekly_report(cfg, state, today, stats), reserve=1):
+        state["weekly_sent_period"] = period
+        state.pop("weekly_pending_period", None)
+        print("[OK] 周报已发送")
+        return True
+    print("[WARN] 周报未发送成功，下轮重试")
+    return False
 
 
 # ----------------------------------------------------------------------------
@@ -1026,9 +1146,10 @@ def main():
     cfg = load_config()
     state = load_state()
     if "--weekly" in args:
-        weekly(cfg, state)
+        weekly(cfg, state, manual=True)
     else:
         monitor(cfg, state)
+        weekly(cfg, state)
     save_state(state)
 
 
