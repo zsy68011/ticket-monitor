@@ -5612,7 +5612,7 @@
  "xsd_init": "2026-12-26",
  "ann_queue": [],
  "pending_events": [],
- "cal_fail": 1,
+ "cal_fail": 2,
  "detail_fail": 0,
  "push_daily": {
   "date": "2026-12-26",
