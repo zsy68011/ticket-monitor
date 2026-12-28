@@ -1,7 +1,6 @@
 name: weekly-report
 on:
-  # 定时周报由常规 monitor 轮询在北京周一 09:00 后自动尝试。
-  # 此入口保留给人工补发；同一周成功后不会重复。
+  # 微信周报默认关闭，由 Dot 提供；此手动入口仍可预览周报。
   workflow_dispatch:
 
 permissions:
@@ -28,7 +27,7 @@ jobs:
       - name: Install deps
         run: pip install -r requirements.txt
 
-      - name: Send weekly report
+      - name: Generate weekly report
         env:
           GH_TOKEN: ${{ github.token }}
           SCT_SENDKEY: ${{ secrets.SCT_SENDKEY }}
