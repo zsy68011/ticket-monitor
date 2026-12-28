@@ -21,7 +21,7 @@ def event(pid="1", typ="on_sale", **kw):
     return {"pid": pid, "type": typ, "name": f"演出 {pid}", "vname": "场馆",
             "date_range": "2027-01-15", **kw}
 
-CFG = {"venues": {k: k in ("ncpa", "bpac", "gtys", "xsd") for k in
+CFG = {"push_weekly_wechat": True, "venues": {k: k in ("ncpa", "bpac", "gtys", "xsd") for k in
                     ("ncpa", "bpac", "taihu", "cnto", "bjyt", "zsyt", "gtys", "clcn", "xsd")}}
 
 class ReliabilityTests(unittest.TestCase):
@@ -149,6 +149,47 @@ class ReliabilityTests(unittest.TestCase):
         self.assertIn("在售 2 个，待开票 1 个",report)
         self.assertNotIn("中山公园音乐堂",report)
         self.assertIn("Actions 总体统计暂不可用",report)
+
+    def test_disabled_weekly_never_uses_wechat_or_budget(self):
+        for cfg in ({**CFG, "push_weekly_wechat": False},
+                    {k: v for k, v in CFG.items() if k != "push_weekly_wechat"}):
+            self.assertFalse(m.DEFAULT_CONFIG["push_weekly_wechat"])
+            s = state(push_daily={"date":"2026-12-20","count":4},
+                      weekly_pending_period="2026-12-21")
+            with patch.object(m,"push",return_value=True) as send, \
+                 patch.object(m,"try_send") as try_send, \
+                 patch.object(m,"collect_weekly_stats",return_value=None) as stats, \
+                 patch("builtins.print") as preview:
+                self.assertFalse(m.weekly(cfg,s,bj(21,9,1)))
+                stats.assert_not_called()
+                self.assertFalse(m.weekly(cfg,s,bj(22,9,1),manual=True))
+                send.assert_not_called()
+                try_send.assert_not_called()
+                self.assertNotIn("weekly_pending_period",s)
+                self.assertNotIn("weekly_sent_period",s)
+                self.assertEqual(s["push_daily"],{"date":"2026-12-20","count":4})
+                stats.assert_called_once()
+                self.assertIn("开票监控周报",preview.call_args.args[0])
+
+    def test_production_config_disables_weekly_in_both_entry_points(self):
+        self.assertFalse(m.load_config()["push_weekly_wechat"])
+        s = state(push_daily={"date":"2026-12-21","count":2})
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(m,"STATE_FILE",Path(td)/"state.json"), \
+             patch.object(m,"now_bj",return_value=bj(21,9,1)), \
+             patch.object(m,"monitor") as poll, \
+             patch.object(m,"push") as send, \
+             patch.object(m,"collect_weekly_stats",return_value=None), \
+             patch("builtins.print"):
+            m.save_state(s)
+            with patch.object(m.sys,"argv",["monitor.py"]):
+                m.main()
+            poll.assert_called_once()
+            with patch.object(m.sys,"argv",["monitor.py","--weekly"]):
+                m.main()
+            send.assert_not_called()
+            self.assertEqual(m.load_state()["push_daily"],s["push_daily"])
+            self.assertNotIn("weekly_sent_period",m.load_state())
 
     def test_weekly_retry_dedupe_and_reserve(self):
         s=state(push_daily={"date":"2026-12-21","count":4})
