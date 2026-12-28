@@ -18,7 +18,7 @@
 
 用法:
   python monitor.py            # 常规轮询
-  python monitor.py --weekly   # 手动请求本期周报（常规轮询会自动于周一9点后尝试）
+  python monitor.py --weekly   # 手动预览本期周报（默认不走微信推送）
 """
 import json
 import html
@@ -109,6 +109,7 @@ ANN_FLUSH_MINUTE = 15       # 公告类每小时首个轮询槽（:07）合并�
 
 DEFAULT_CONFIG = {
     "months_ahead": 2,        # 监控当月起共 3 个月（current + 2）
+    "push_weekly_wechat": False,  # 周报改由 Dot 提供，不占用微信开票额度
     "push_upcoming": True,    # 新演出官宣为「即将开票」时也推送（用户要提前选演出）
     "venues": {"ncpa": True, "bpac": True, "taihu": False, "cnto": True,
                "bjyt": True, "zsyt": True, "gtys": True, "clcn": True,
@@ -1113,6 +1114,12 @@ def build_weekly_report(cfg, state, today, stats=None):
 def weekly(cfg, state, today=None, manual=False):
     today = today or now_bj()
     start, end = week_period(today)
+    # 禁用微信周报时，不调用推送、不读取或改变每日额度；人工入口仅预览。
+    if cfg.get("push_weekly_wechat", False) is not True:
+        state.pop("weekly_pending_period", None)
+        if manual:
+            print(build_weekly_report(cfg, state, today, collect_weekly_stats(start, end)))
+        return False
     period = end.isoformat()
     if state.get("weekly_sent_period") == period:
         print("[OK] 本周周报已发送，跳过重复发送")
